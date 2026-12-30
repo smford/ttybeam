@@ -1,0 +1,844 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ttybeam</title>
+  <style>
+    :root {
+      --bg: #0b0d10;
+      --fg: #e6edf3;
+      --muted: #6e7681;
+      --ok: #3fb950;
+      --warn: #d29922;
+      --err: #f85149;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: var(--bg);
+      color: var(--fg);
+      overflow: hidden;
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono", "Symbols Nerd Font Mono", "Apple Color Emoji", "Noto Color Emoji", "Courier New", monospace;
+    }
+    #hud {
+      position: fixed;
+      top: 8px;
+      right: 12px;
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 10px;
+      border-radius: 4px;
+      background: rgba(20, 24, 30, 0.85);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 12px;
+      color: var(--muted);
+      pointer-events: none;
+    }
+    #dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--warn);
+    }
+    #dot.ok { background: var(--ok); }
+    #dot.err { background: var(--err); }
+    #viewport {
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      padding: 8px;
+      overflow: hidden;
+    }
+    #term {
+      margin: auto;
+      white-space: pre;
+      line-height: var(--lh, 1.25);
+      letter-spacing: 0;
+      user-select: text;
+    }
+    .row {
+      width: max-content;
+      height: var(--lh, 1.25em);
+      line-height: var(--lh, 1.25em);
+      white-space: pre;
+      overflow: hidden;
+    }
+    .row > span {
+      display: inline-block;
+      height: var(--lh, 1.25em);
+      line-height: var(--lh, 1.25em);
+      vertical-align: top;
+    }
+    .b { font-weight: 700; }
+    .d { opacity: 0.65; }
+    .i { font-style: italic; }
+    .u { text-decoration: underline; }
+    .cur {
+      background: var(--fg);
+      color: var(--bg);
+    }
+    .gcell {
+      display: inline-block;
+      width: 1ch;
+      height: var(--lh, 1.25em);
+      vertical-align: top;
+    }
+    .gsvg {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <span id="dot"></span>
+    <span id="status">CONNECTING</span>
+    <span id="dims">80x24</span>
+  </div>
+  <div id="viewport">
+    <div id="term" aria-live="off"></div>
+  </div>
+
+  <script>
+  (() => {
+    "use strict";
+
+    const ANSI_16 = [
+      "#0b0d10", "#f85149", "#3fb950", "#d29922",
+      "#58a6ff", "#bc8cff", "#39c5cf", "#b1bac4",
+      "#6e7681", "#ff7b72", "#56d364", "#e3b341",
+      "#79c0ff", "#d2a8ff", "#56d4dd", "#f0f6fc"
+    ];
+
+    function color256(n) {
+      if (n < 16) return ANSI_16[n];
+      if (n >= 232) {
+        const v = 8 + (n - 232) * 10;
+        return `rgb(${v},${v},${v})`;
+      }
+      const idx = n - 16;
+      const r = Math.floor(idx / 36);
+      const g = Math.floor((idx % 36) / 6);
+      const b = idx % 6;
+      const map = [0, 95, 135, 175, 215, 255];
+      return `rgb(${map[r]},${map[g]},${map[b]})`;
+    }
+
+    const DEC_SPECIAL = {
+      "`": "◆", "a": "▒", "b": "␉", "c": "␌", "d": "␍", "e": "␊",
+      "f": "°", "g": "±", "h": "␤", "i": "␋", "j": "┘", "k": "┐",
+      "l": "┌", "m": "└", "n": "┼", "o": "⎺", "p": "⎻", "q": "─",
+      "r": "⎼", "s": "⎽", "t": "├", "u": "┤", "v": "┴", "w": "┬",
+      "x": "│", "y": "≤", "z": "≥", "{": "π", "|": "≠", "}": "£",
+      "~": "·"
+    };
+
+    function isZeroWidth(cp) {
+      return (cp >= 0x0300 && cp <= 0x036F) ||
+        (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+        (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+        (cp >= 0x200B && cp <= 0x200D) ||
+        (cp >= 0x20D0 && cp <= 0x20FF) ||
+        (cp >= 0xFE00 && cp <= 0xFE0F) ||
+        (cp >= 0xFE20 && cp <= 0xFE2F);
+    }
+
+    const SVG_NS = "http://www.w3.org/2000/svg";
+
+    // Box-drawing bitmask: [left, right, up, down] weights: 0=none, 1=light, 2=heavy, 3=double
+    const BOX_MAP = {
+      0x2500: [1,1,0,0], 0x2501: [2,2,0,0], 0x2502: [0,0,1,1], 0x2503: [0,0,2,2],
+      0x250C: [0,1,0,1], 0x250F: [0,2,0,2], 0x2510: [1,0,0,1], 0x2513: [2,0,0,2],
+      0x2514: [0,1,1,0], 0x2517: [0,2,2,0], 0x2518: [1,0,1,0], 0x251B: [2,0,2,0],
+      0x251C: [0,1,1,1], 0x2523: [0,2,2,2], 0x2524: [1,0,1,1], 0x252B: [2,0,2,2],
+      0x252C: [1,1,0,1], 0x2533: [2,2,0,2], 0x2534: [1,1,1,0], 0x253B: [2,2,2,0],
+      0x253C: [1,1,1,1], 0x254B: [2,2,2,2],
+      0x2550: [3,3,0,0], 0x2551: [0,0,3,3],
+      0x2554: [0,3,0,3], 0x2557: [3,0,0,3], 0x255A: [0,3,3,0], 0x255D: [3,0,3,0],
+      0x2560: [0,3,3,3], 0x2563: [3,0,3,3], 0x2566: [3,3,0,3], 0x2569: [3,3,3,0],
+      0x256C: [3,3,3,3],
+      0x2574: [1,0,0,0], 0x2575: [0,0,1,0], 0x2576: [0,1,0,0], 0x2577: [0,0,0,1],
+      0x2578: [2,0,0,0], 0x2579: [0,0,2,0], 0x257A: [0,2,0,0], 0x257B: [0,0,0,2]
+    };
+
+    function makeGlyphSVG(ch) {
+      const cp = ch.codePointAt(0);
+      let inner = "";
+
+      // Powerline glyphs
+      if (cp === 0xE0B0) inner = '<polygon points="0,0 100,100 0,200" fill="currentColor"/>';
+      else if (cp === 0xE0B1) inner = '<polyline points="15,0 85,100 15,200" fill="none" stroke="currentColor" stroke-width="14"/>';
+      else if (cp === 0xE0B2) inner = '<polygon points="100,0 0,100 100,200" fill="currentColor"/>';
+      else if (cp === 0xE0B3) inner = '<polyline points="85,0 15,100 85,200" fill="none" stroke="currentColor" stroke-width="14"/>';
+      else if (cp === 0xE0B4) inner = '<path d="M0,0 A100,100 0 0,1 0,200 Z" fill="currentColor"/>';
+      else if (cp === 0xE0B5) inner = '<path d="M0,0 A100,100 0 0,1 0,200" fill="none" stroke="currentColor" stroke-width="14"/>';
+      else if (cp === 0xE0B6) inner = '<path d="M100,0 A100,100 0 0,0 100,200 Z" fill="currentColor"/>';
+      else if (cp === 0xE0B7) inner = '<path d="M100,0 A100,100 0 0,0 100,200" fill="none" stroke="currentColor" stroke-width="14"/>';
+      else if (cp === 0xE0B8) inner = '<polygon points="0,0 100,200 0,200" fill="currentColor"/>';
+      else if (cp === 0xE0BA) inner = '<polygon points="100,0 100,200 0,200" fill="currentColor"/>';
+      else if (cp === 0xE0BC) inner = '<polygon points="0,0 100,0 0,200" fill="currentColor"/>';
+      else if (cp === 0xE0BE) inner = '<polygon points="0,0 100,0 100,200" fill="currentColor"/>';
+      else if (cp === 0xE0A0) inner = '<circle cx="30" cy="45" r="16" fill="none" stroke="currentColor" stroke-width="12"/><circle cx="30" cy="155" r="16" fill="none" stroke="currentColor" stroke-width="12"/><circle cx="75" cy="80" r="16" fill="none" stroke="currentColor" stroke-width="12"/><line x1="30" y1="61" x2="30" y2="139" stroke="currentColor" stroke-width="12"/><path d="M30,130 Q30,96 62,86" fill="none" stroke="currentColor" stroke-width="12"/>';
+      else if (cp === 0xE0A2) inner = '<rect x="18" y="88" width="64" height="84" rx="8" fill="currentColor"/><path d="M30,88 V62 A20,20 0 0,1 70,62 V88" fill="none" stroke="currentColor" stroke-width="12"/>';
+      // Rounded box corners
+      else if (cp === 0x256D) inner = '<path d="M100,100 Q50,100 50,200" fill="none" stroke="currentColor" stroke-width="10"/>';
+      else if (cp === 0x256E) inner = '<path d="M0,100 Q50,100 50,200" fill="none" stroke="currentColor" stroke-width="10"/>';
+      else if (cp === 0x256F) inner = '<path d="M0,100 Q50,100 50,0" fill="none" stroke="currentColor" stroke-width="10"/>';
+      else if (cp === 0x2570) inner = '<path d="M100,100 Q50,100 50,0" fill="none" stroke="currentColor" stroke-width="10"/>';
+      // Block elements
+      else if (cp === 0x2580) inner = '<rect x="0" y="0" width="100" height="100" fill="currentColor"/>';
+      else if (cp >= 0x2581 && cp <= 0x2588) {
+        const h = (cp - 0x2580) * 25;
+        inner = `<rect x="0" y="${200 - h}" width="100" height="${h}" fill="currentColor"/>`;
+      } else if (cp >= 0x2589 && cp <= 0x258F) {
+        const w = (0x2590 - cp) * 12.5;
+        inner = `<rect x="0" y="0" width="${w}" height="200" fill="currentColor"/>`;
+      } else if (cp === 0x2590) inner = '<rect x="50" y="0" width="50" height="200" fill="currentColor"/>';
+      else if (cp === 0x2591) inner = '<rect x="0" y="0" width="100" height="200" fill="currentColor" fill-opacity="0.25"/>';
+      else if (cp === 0x2592) inner = '<rect x="0" y="0" width="100" height="200" fill="currentColor" fill-opacity="0.5"/>';
+      else if (cp === 0x2593) inner = '<rect x="0" y="0" width="100" height="200" fill="currentColor" fill-opacity="0.75"/>';
+      else if (cp === 0x2594) inner = '<rect x="0" y="0" width="100" height="25" fill="currentColor"/>';
+      else if (cp === 0x2595) inner = '<rect x="87.5" y="0" width="12.5" height="200" fill="currentColor"/>';
+      // Standard box drawing
+      else if (BOX_MAP[cp]) {
+        const [l, r, u, d] = BOX_MAP[cp];
+        const seg = (x1, y1, x2, y2, w) => {
+          if (w === 1) return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="currentColor" stroke-width="10"/>`;
+          if (w === 2) return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="currentColor" stroke-width="22"/>`;
+          if (w === 3) {
+            if (y1 === y2) return `<line x1="${x1}" y1="${y1 - 14}" x2="${x2}" y2="${y2 - 14}" stroke="currentColor" stroke-width="9"/><line x1="${x1}" y1="${y1 + 14}" x2="${x2}" y2="${y2 + 14}" stroke="currentColor" stroke-width="9"/>`;
+            return `<line x1="${x1 - 10}" y1="${y1}" x2="${x2 - 10}" y2="${y2}" stroke="currentColor" stroke-width="9"/><line x1="${x1 + 10}" y1="${y1}" x2="${x2 + 10}" y2="${y2}" stroke="currentColor" stroke-width="9"/>`;
+          }
+          return "";
+        };
+        inner = seg(0, 100, 55, 100, l) + seg(45, 100, 100, 100, r) + seg(50, 0, 50, 110, u) + seg(50, 90, 50, 200, d);
+      } else {
+        return null;
+      }
+
+      const svg = document.createElementNS(SVG_NS, "svg");
+      svg.setAttribute("viewBox", "0 0 100 200");
+      svg.setAttribute("preserveAspectRatio", "none");
+      svg.setAttribute("class", "gsvg");
+      svg.innerHTML = inner;
+      return svg;
+    }
+
+    class Terminal {
+      constructor(el, dimsEl) {
+        this.el = el;
+        this.dimsEl = dimsEl;
+        this.cols = 80;
+        this.rows = 24;
+        this.decoder = new TextDecoder("utf-8", { fatal: false });
+        this.state = 0; // 0: normal, 1: ESC, 2: CSI, 3: OSC, 4: OSC ESC, 5: charset
+        this.csiBuf = "";
+        this.escPrefix = "";
+        this.charsetG0 = "B";
+        this.charsetG1 = "B";
+        this.useG1 = false;
+        this.dirty = false;
+        this.showCursor = true;
+        this.resetAttr();
+        this.mainGrid = this.makeGrid(this.cols, this.rows);
+        this.altGrid = null;
+        this.grid = this.mainGrid;
+        this.cx = 0;
+        this.cy = 0;
+        this.wrapPending = false;
+        this.scrollTop = 0;
+        this.scrollBottom = this.rows - 1;
+        this.saved = { cx: 0, cy: 0 };
+        this.savedAlt = { cx: 0, cy: 0 };
+        this.fitFont();
+        this.render();
+      }
+
+      reset() {
+        this.state = 0;
+        this.csiBuf = "";
+        this.useG1 = false;
+        this.charsetG0 = "B";
+        this.charsetG1 = "B";
+        this.wrapPending = false;
+        this.scrollTop = 0;
+        this.scrollBottom = this.rows - 1;
+        this.cx = 0;
+        this.cy = 0;
+        this.resetAttr();
+        this.mainGrid = this.makeGrid(this.cols, this.rows);
+        this.altGrid = null;
+        this.grid = this.mainGrid;
+        this.dirty = true;
+      }
+
+      resetAttr() {
+        this.attr = { fg: null, bg: null, b: false, d: false, i: false, u: false, inv: false };
+      }
+
+      cloneAttr() {
+        return { ...this.attr };
+      }
+
+      blankCell() {
+        if (!this.attr || !this.attr.bg) return { ch: " ", a: null };
+        return { ch: " ", a: { fg: null, bg: this.attr.bg, b: false, d: false, i: false, u: false, inv: false } };
+      }
+
+      makeRow(cols) {
+        const row = new Array(cols);
+        for (let i = 0; i < cols; i++) row[i] = this.blankCell();
+        return row;
+      }
+
+      makeGrid(cols, rows) {
+        const g = new Array(rows);
+        for (let r = 0; r < rows; r++) g[r] = this.makeRow(cols);
+        return g;
+      }
+
+      resize(cols, rows) {
+        if (cols <= 0 || rows <= 0) return;
+        if (cols === this.cols && rows === this.rows) return;
+        const resizeGrid = (oldG) => {
+          const ng = this.makeGrid(cols, rows);
+          const copyRows = Math.min(oldG.length, rows);
+          for (let r = 0; r < copyRows; r++) {
+            const copyCols = Math.min(oldG[r].length, cols);
+            for (let c = 0; c < copyCols; c++) ng[r][c] = oldG[r][c];
+          }
+          return ng;
+        };
+        const onAlt = this.grid === this.altGrid;
+        this.mainGrid = resizeGrid(this.mainGrid);
+        if (this.altGrid) this.altGrid = resizeGrid(this.altGrid);
+        this.grid = onAlt ? this.altGrid : this.mainGrid;
+        this.cols = cols;
+        this.rows = rows;
+        this.cx = Math.min(this.cx, cols - 1);
+        this.cy = Math.min(this.cy, rows - 1);
+        this.wrapPending = false;
+        this.scrollTop = 0;
+        this.scrollBottom = rows - 1;
+        this.dimsEl.textContent = `${cols}x${rows}`;
+        this.fitFont();
+        this.dirty = true;
+      }
+
+      measureCharRatio() {
+        try {
+          const probe = document.createElement("span");
+          probe.style.cssText = "position:absolute;visibility:hidden;white-space:pre;font-size:100px;font-family:" + getComputedStyle(this.el).fontFamily;
+          probe.textContent = "0000000000";
+          document.body.appendChild(probe);
+          const w = probe.getBoundingClientRect().width;
+          document.body.removeChild(probe);
+          if (w > 0) return w / 1000;
+        } catch (_) {}
+        return 0.61;
+      }
+
+      fitFont() {
+        if (!this.charRatio) this.charRatio = this.measureCharRatio();
+        const vw = window.innerWidth - 16;
+        const vh = window.innerHeight - 16;
+        const byW = vw / (this.cols * this.charRatio);
+        const byH = vh / (this.rows * 1.25);
+        let px = Math.max(8, Math.min(48, Math.floor(Math.min(byW, byH))));
+        while (px > 8) {
+          const lh = Math.max(px, Math.floor(px * 1.25));
+          this.el.style.fontSize = px + "px";
+          this.el.style.setProperty("--lh", lh + "px");
+          if (this.el.scrollWidth <= vw && this.el.scrollHeight <= vh) break;
+          px--;
+        }
+        if (px <= 8) {
+          const lh = Math.max(8, Math.floor(8 * 1.25));
+          this.el.style.fontSize = "8px";
+          this.el.style.setProperty("--lh", lh + "px");
+        }
+      }
+
+      scrollUp(n = 1, top = this.scrollTop, bottom = this.scrollBottom) {
+        const t = Math.max(0, top);
+        const b = Math.min(this.rows - 1, bottom);
+        if (t > b) return;
+        for (let k = 0; k < n; k++) {
+          this.grid.splice(t, 1);
+          this.grid.splice(b, 0, this.makeRow(this.cols));
+        }
+      }
+
+      scrollDown(n = 1, top = this.scrollTop, bottom = this.scrollBottom) {
+        const t = Math.max(0, top);
+        const b = Math.min(this.rows - 1, bottom);
+        if (t > b) return;
+        for (let k = 0; k < n; k++) {
+          this.grid.splice(b, 1);
+          this.grid.splice(t, 0, this.makeRow(this.cols));
+        }
+      }
+
+      newline() {
+        this.wrapPending = false;
+        if (this.cy === this.scrollBottom) {
+          this.scrollUp(1);
+        } else if (this.cy + 1 < this.rows) {
+          this.cy++;
+        }
+      }
+
+      putChar(ch) {
+        if (this.wrapPending) {
+          this.cx = 0;
+          this.newline();
+        }
+        this.grid[this.cy][this.cx] = { ch, a: this.cloneAttr() };
+        if (this.cx + 1 >= this.cols) {
+          this.wrapPending = true;
+        } else {
+          this.cx++;
+        }
+      }
+
+      feed(bytes) {
+        const text = this.decoder.decode(bytes, { stream: true });
+        for (const rawCh of text) {
+          let ch = rawCh;
+          const code = ch.codePointAt(0);
+
+          if (this.state === 3) { // OSC
+            if (code === 7) this.state = 0;
+            else if (code === 27) this.state = 4;
+            continue;
+          }
+          if (this.state === 4) { // OSC ESC
+            this.state = (ch === "\\") ? 0 : 3;
+            continue;
+          }
+          if (this.state === 5) { // Charset designation (e.g. ESC ( 0)
+            if (this.escPrefix === "(") this.charsetG0 = ch;
+            else if (this.escPrefix === ")") this.charsetG1 = ch;
+            this.state = 0;
+            continue;
+          }
+          if (this.state === 1) { // ESC
+            if (ch === "[") { this.state = 2; this.csiBuf = ""; }
+            else if (ch === "]" || ch === "P" || ch === "_" || ch === "^" || ch === "X") {
+              this.state = 3; // OSC / DCS / APC / PM / SOS (terminated by ST or BEL)
+            }
+            else if (ch === "(" || ch === ")" || ch === "*" || ch === "+") {
+              this.escPrefix = ch;
+              this.state = 5;
+            } else if (ch === "M") {
+              this.wrapPending = false;
+              if (this.cy === this.scrollTop) this.scrollDown(1);
+              else if (this.cy > 0) this.cy--;
+              this.state = 0;
+            } else if (ch === "7") {
+              this.saved = { cx: this.cx, cy: this.cy };
+              this.state = 0;
+            } else if (ch === "8") {
+              this.wrapPending = false;
+              this.cx = Math.min(this.saved.cx, this.cols - 1);
+              this.cy = Math.min(this.saved.cy, this.rows - 1);
+              this.state = 0;
+            } else if (ch === "c") {
+              this.reset();
+              this.state = 0;
+            } else {
+              this.state = 0;
+            }
+            continue;
+          }
+          if (this.state === 2) { // CSI
+            if (code >= 0x40 && code <= 0x7e) {
+              this.handleCSI(this.csiBuf, ch);
+              this.state = 0;
+            } else {
+              this.csiBuf += ch;
+            }
+            continue;
+          }
+
+          // Normal state
+          if (code === 27) { this.state = 1; continue; }
+          if (code === 14) { this.useG1 = true; continue; }
+          if (code === 15) { this.useG1 = false; continue; }
+          if (code === 13) { this.cx = 0; this.wrapPending = false; continue; }
+          if (code === 10 || code === 11 || code === 12) {
+            this.newline();
+            continue;
+          }
+          if (code === 8) { this.wrapPending = false; if (this.cx > 0) this.cx--; continue; }
+          if (code === 9) {
+            this.wrapPending = false;
+            const next = Math.min(this.cols - 1, (Math.floor(this.cx / 8) + 1) * 8);
+            this.cx = next;
+            continue;
+          }
+          if (code < 32) continue;
+
+          if (isZeroWidth(code)) {
+            if (this.cx > 0) {
+              this.grid[this.cy][this.cx - 1].ch += ch;
+            }
+            continue;
+          }
+
+          const activeCharset = this.useG1 ? this.charsetG1 : this.charsetG0;
+          if (activeCharset === "0" && DEC_SPECIAL[ch]) {
+            ch = DEC_SPECIAL[ch];
+          }
+          this.putChar(ch);
+        }
+        this.dirty = true;
+      }
+
+      handleCSI(raw, cmd) {
+        if (raw.startsWith(">") || raw.startsWith("<") || raw.startsWith("=")) {
+          return;
+        }
+        const priv = raw.startsWith("?");
+        const clean = priv ? raw.slice(1) : raw;
+        const params = clean === "" ? [] : clean.split(";").map(s => parseInt(s, 10) || 0);
+        const p0 = params[0] || 0;
+        const p1 = params[1] || 0;
+
+        if (priv) {
+          if (cmd === "h" && (p0 === 1049 || p0 === 1047 || p0 === 47)) {
+            if (p0 === 1049) this.savedAlt = { cx: this.cx, cy: this.cy };
+            this.altGrid = this.makeGrid(this.cols, this.rows);
+            this.grid = this.altGrid;
+            this.scrollTop = 0;
+            this.scrollBottom = this.rows - 1;
+            this.wrapPending = false;
+          } else if (cmd === "l" && (p0 === 1049 || p0 === 1047 || p0 === 47)) {
+            this.grid = this.mainGrid;
+            if (p0 === 1049) {
+              this.cx = Math.min(this.savedAlt.cx, this.cols - 1);
+              this.cy = Math.min(this.savedAlt.cy, this.rows - 1);
+            }
+            this.scrollTop = 0;
+            this.scrollBottom = this.rows - 1;
+            this.wrapPending = false;
+          } else if (cmd === "h" && p0 === 25) {
+            this.showCursor = true;
+          } else if (cmd === "l" && p0 === 25) {
+            this.showCursor = false;
+          }
+          return;
+        }
+
+        switch (cmd) {
+          case "A": this.wrapPending = false; this.cy = Math.max(0, this.cy - (p0 || 1)); break;
+          case "B": this.wrapPending = false; this.cy = Math.min(this.rows - 1, this.cy + (p0 || 1)); break;
+          case "C": this.wrapPending = false; this.cx = Math.min(this.cols - 1, this.cx + (p0 || 1)); break;
+          case "D": this.wrapPending = false; this.cx = Math.max(0, this.cx - (p0 || 1)); break;
+          case "E": this.wrapPending = false; this.cy = Math.min(this.rows - 1, this.cy + (p0 || 1)); this.cx = 0; break;
+          case "F": this.wrapPending = false; this.cy = Math.max(0, this.cy - (p0 || 1)); this.cx = 0; break;
+          case "G": this.wrapPending = false; this.cx = Math.max(0, Math.min(this.cols - 1, (p0 || 1) - 1)); break;
+          case "d": this.wrapPending = false; this.cy = Math.max(0, Math.min(this.rows - 1, (p0 || 1) - 1)); break;
+          case "H":
+          case "f":
+            this.wrapPending = false;
+            this.cy = Math.max(0, Math.min(this.rows - 1, (p0 || 1) - 1));
+            this.cx = Math.max(0, Math.min(this.cols - 1, (p1 || 1) - 1));
+            break;
+          case "J":
+            if (p0 === 0) {
+              for (let c = this.cx; c < this.cols; c++) this.grid[this.cy][c] = this.blankCell();
+              for (let r = this.cy + 1; r < this.rows; r++) this.grid[r] = this.makeRow(this.cols);
+            } else if (p0 === 1) {
+              for (let r = 0; r < this.cy; r++) this.grid[r] = this.makeRow(this.cols);
+              for (let c = 0; c <= this.cx; c++) this.grid[this.cy][c] = this.blankCell();
+            } else if (p0 === 2 || p0 === 3) {
+              for (let r = 0; r < this.rows; r++) this.grid[r] = this.makeRow(this.cols);
+            }
+            break;
+          case "K":
+            if (p0 === 0) {
+              for (let c = this.cx; c < this.cols; c++) this.grid[this.cy][c] = this.blankCell();
+            } else if (p0 === 1) {
+              for (let c = 0; c <= this.cx; c++) this.grid[this.cy][c] = this.blankCell();
+            } else if (p0 === 2) {
+              this.grid[this.cy] = this.makeRow(this.cols);
+            }
+            break;
+          case "X": {
+            const n = Math.min(p0 || 1, this.cols - this.cx);
+            for (let i = 0; i < n; i++) this.grid[this.cy][this.cx + i] = this.blankCell();
+            break;
+          }
+          case "@": {
+            const n = Math.min(p0 || 1, this.cols - this.cx);
+            const row = this.grid[this.cy];
+            for (let i = 0; i < n; i++) {
+              row.pop();
+              row.splice(this.cx, 0, this.blankCell());
+            }
+            break;
+          }
+          case "P": {
+            const n = Math.min(p0 || 1, this.cols - this.cx);
+            const row = this.grid[this.cy];
+            row.splice(this.cx, n);
+            for (let i = 0; i < n; i++) row.push(this.blankCell());
+            break;
+          }
+          case "L":
+            if (this.cy >= this.scrollTop && this.cy <= this.scrollBottom) {
+              this.scrollDown(p0 || 1, this.cy, this.scrollBottom);
+            }
+            break;
+          case "M":
+            if (this.cy >= this.scrollTop && this.cy <= this.scrollBottom) {
+              this.scrollUp(p0 || 1, this.cy, this.scrollBottom);
+            }
+            break;
+          case "r": {
+            const top = (p0 || 1) - 1;
+            const bot = (p1 || this.rows) - 1;
+            if (top >= 0 && bot < this.rows && top < bot) {
+              this.scrollTop = top;
+              this.scrollBottom = bot;
+            } else {
+              this.scrollTop = 0;
+              this.scrollBottom = this.rows - 1;
+            }
+            this.cx = 0;
+            this.cy = 0;
+            this.wrapPending = false;
+            break;
+          }
+          case "S": this.scrollUp(p0 || 1); break;
+          case "T": this.scrollDown(p0 || 1); break;
+          case "s": this.saved = { cx: this.cx, cy: this.cy }; break;
+          case "u":
+            this.wrapPending = false;
+            this.cx = Math.min(this.saved.cx, this.cols - 1);
+            this.cy = Math.min(this.saved.cy, this.rows - 1);
+            break;
+          case "m": this.handleSGR(params.length ? params : [0]); break;
+        }
+      }
+
+      handleSGR(params) {
+        for (let i = 0; i < params.length; i++) {
+          const p = params[i];
+          if (p === 0) this.resetAttr();
+          else if (p === 1) this.attr.b = true;
+          else if (p === 2) this.attr.d = true;
+          else if (p === 3) this.attr.i = true;
+          else if (p === 4) this.attr.u = true;
+          else if (p === 7) this.attr.inv = true;
+          else if (p === 22) { this.attr.b = false; this.attr.d = false; }
+          else if (p === 23) this.attr.i = false;
+          else if (p === 24) this.attr.u = false;
+          else if (p === 27) this.attr.inv = false;
+          else if (p >= 30 && p <= 37) this.attr.fg = ANSI_16[p - 30];
+          else if (p === 39) this.attr.fg = null;
+          else if (p >= 40 && p <= 47) this.attr.bg = ANSI_16[p - 40];
+          else if (p === 49) this.attr.bg = null;
+          else if (p >= 90 && p <= 97) this.attr.fg = ANSI_16[p - 90 + 8];
+          else if (p >= 100 && p <= 107) this.attr.bg = ANSI_16[p - 100 + 8];
+          else if (p === 38 || p === 48) {
+            const isFg = p === 38;
+            const mode = params[i + 1];
+            if (mode === 5 && i + 2 < params.length) {
+              const col = color256(params[i + 2]);
+              if (isFg) this.attr.fg = col; else this.attr.bg = col;
+              i += 2;
+            } else if (mode === 2 && i + 4 < params.length) {
+              const col = `rgb(${params[i + 2]},${params[i + 3]},${params[i + 4]})`;
+              if (isFg) this.attr.fg = col; else this.attr.bg = col;
+              i += 4;
+            }
+          }
+        }
+      }
+
+      render() {
+        if (this.dirty) {
+          this.dirty = false;
+          const frag = document.createDocumentFragment();
+          for (let r = 0; r < this.rows; r++) {
+            const rowEl = document.createElement("div");
+            rowEl.className = "row";
+            const row = this.grid[r];
+            let c = 0;
+            while (c < this.cols) {
+              const cell = row[c];
+              const isCur = this.showCursor && r === this.cy && c === this.cx;
+              const a = cell.a;
+              const glyphSvg = makeGlyphSVG(cell.ch);
+              if (glyphSvg) {
+                const span = document.createElement("span");
+                span.className = isCur ? "gcell cur" : "gcell";
+                if (!isCur && a) {
+                  const fg = a.inv ? (a.bg || "#0b0d10") : a.fg;
+                  const bg = a.inv ? (a.fg || "#e6edf3") : a.bg;
+                  if (fg) span.style.color = fg;
+                  if (bg) span.style.backgroundColor = bg;
+                }
+                span.appendChild(glyphSvg);
+                rowEl.appendChild(span);
+                c++;
+                continue;
+              }
+
+              const key = isCur ? "__CUR__" : (a ? `${a.fg}|${a.bg}|${a.b}|${a.d}|${a.i}|${a.u}|${a.inv}` : "");
+              let text = cell.ch;
+              let end = c + 1;
+              if (!isCur) {
+                while (end < this.cols) {
+                  if (this.showCursor && r === this.cy && end === this.cx) break;
+                  const nc = row[end];
+                  if (makeGlyphSVG(nc.ch)) break;
+                  const na = nc.a;
+                  const nkey = na ? `${na.fg}|${na.bg}|${na.b}|${na.d}|${na.i}|${na.u}|${na.inv}` : "";
+                  if (nkey !== key) break;
+                  text += nc.ch;
+                  end++;
+                }
+              }
+              if (key === "") {
+                const span = document.createElement("span");
+                span.textContent = text;
+                rowEl.appendChild(span);
+              } else {
+                const span = document.createElement("span");
+                if (isCur) {
+                  span.className = "cur";
+                } else {
+                  let cls = "";
+                  if (a.b) cls += " b";
+                  if (a.d) cls += " d";
+                  if (a.i) cls += " i";
+                  if (a.u) cls += " u";
+                  if (cls) span.className = cls.trim();
+                  const fg = a.inv ? (a.bg || "#0b0d10") : a.fg;
+                  const bg = a.inv ? (a.fg || "#e6edf3") : a.bg;
+                  if (fg) span.style.color = fg;
+                  if (bg) span.style.backgroundColor = bg;
+                }
+                span.textContent = text;
+                rowEl.appendChild(span);
+              }
+              c = end;
+            }
+            frag.appendChild(rowEl);
+          }
+          this.el.textContent = "";
+          this.el.appendChild(frag);
+        }
+        requestAnimationFrame(() => this.render());
+      }
+    }
+
+    const term = new Terminal(
+      document.getElementById("term"),
+      document.getElementById("dims")
+    );
+    const dotEl = document.getElementById("dot");
+    const statusEl = document.getElementById("status");
+
+    window.addEventListener("resize", () => term.fitFont());
+
+    let delay = 1000;
+    function connect() {
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const wsURL = `${proto}//${location.host}/ws${location.search}`;
+      dotEl.className = "";
+      statusEl.textContent = "CONNECTING";
+
+      const ws = new WebSocket(wsURL);
+      ws.binaryType = "arraybuffer";
+
+      ws.onopen = () => {
+        delay = 1000;
+        term.reset();
+        dotEl.className = "ok";
+        statusEl.textContent = "LIVE";
+      };
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data === "string") {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === "resize") {
+              term.resize(msg.cols, msg.rows);
+            }
+          } catch (_) {}
+          return;
+        }
+        term.feed(new Uint8Array(ev.data));
+      };
+
+      ws.onclose = () => {
+        dotEl.className = "err";
+        statusEl.textContent = "RECONNECTING";
+        setTimeout(connect, delay);
+        delay = Math.min(5000, delay * 2);
+      };
+
+      ws.onerror = () => {
+        ws.close();
+      };
+    }
+
+    connect();
+
+    // Best-effort screensaver prevention for TV browsers.
+    // 1. Screen Wake Lock API (works on HTTPS / localhost).
+    function keepAwake() {
+      if (navigator.wakeLock && navigator.wakeLock.request) {
+        navigator.wakeLock.request("screen").catch(() => {});
+      }
+    }
+    keepAwake();
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) keepAwake();
+    });
+
+    // 2. Silent 1x1 canvas media stream so webOS/Chromium treats the tab as active playback over HTTP.
+    (function startMediaKeepAwake() {
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = 2;
+        canvas.height = 2;
+        const ctx = canvas.getContext("2d");
+        if (!ctx || !canvas.captureStream) return;
+        let tick = 0;
+        const draw = () => {
+          tick = 1 - tick;
+          ctx.fillStyle = tick ? "#0b0d10" : "#0b0d11";
+          ctx.fillRect(0, 0, 2, 2);
+        };
+        draw();
+        setInterval(draw, 5000);
+        const video = document.createElement("video");
+        video.muted = true;
+        video.autoplay = true;
+        video.loop = true;
+        video.playsInline = true;
+        video.setAttribute("playsinline", "");
+        video.style.cssText = "position:fixed;bottom:0;right:0;width:2px;height:2px;opacity:0.01;pointer-events:none;";
+        video.srcObject = canvas.captureStream(1);
+        document.body.appendChild(video);
+        const tryPlay = () => video.play().catch(() => {});
+        tryPlay();
+        document.addEventListener("visibilitychange", () => {
+          if (!document.hidden) tryPlay();
+        });
+      } catch (_) {}
+    })();
+  })();
+  </script>
+</body>
+</html>
